@@ -1,0 +1,343 @@
+name: 构建系统镜像
+
+on:
+  workflow_dispatch:
+    inputs:
+      system_type:
+        description: '系统类型'
+        required: true
+        default: 'ubuntu-desktop'
+        type: choice
+        options:
+          - ubuntu-desktop
+          - ubuntu-server
+      kernel_version:
+        description: '内核版本号 (从 Release 下载对应版本)'
+        required: true
+        default: '6.18'
+      desktop_environment:
+        description: '桌面环境 (仅适用于Desktop版本)'
+        required: false
+        default: 'kde-full'
+        type: choice
+        options:
+          - phosh-core
+          - phosh-full
+          - phosh-phone
+          - kde-full
+          - gnome-full
+          - xfce-full
+
+jobs:
+  build-system-image:
+    runs-on: ubuntu-24.04-arm
+
+    permissions:
+      contents: write
+      packages: write
+
+    env:
+      BUILD_TIMESTAMP: ${{ format('{0}', github.run_id) }}-${{ github.run_number }}
+      SYSTEM_TYPE: ${{ inputs.system_type }}
+      KERNEL_VERSION: ${{ inputs.kernel_version }}
+      DESKTOP_ENV: ${{ inputs.desktop_environment || 'kde-full' }}
+    
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装构建工具
+        run: |
+          sudo apt update
+          sudo apt install -y debootstrap p7zip-full
+
+      - name: 验证构建参数
+        run: |
+          echo "构建配置:"
+          echo "系统类型: ${{ env.SYSTEM_TYPE }}"
+          echo "内核版本: ${{ env.KERNEL_VERSION }}"
+          echo "桌面环境: ${{ env.DESKTOP_ENV }}"
+          
+          if [[ "${{ env.SYSTEM_TYPE }}" == *"desktop"* && -z "${{ inputs.desktop_environment }}" ]]; then
+            echo "错误: Desktop版本必须指定桌面环境参数"
+            exit 1
+          fi
+          
+          if [[ "${{ env.SYSTEM_TYPE }}" == *"desktop"* ]]; then
+            DESKTOP_TYPE="${{ env.DESKTOP_ENV }}"
+            if [[ ! "$DESKTOP_TYPE" =~ ^(phosh-core|phosh-full|phosh-phone|kde-full|gnome-full|xfce-full)$ ]]; then
+              echo "错误: 无效的桌面环境选项: $DESKTOP_TYPE"
+              exit 1
+            fi
+          fi
+
+      - name: 下载内核编译产物
+        id: download-kernel
+        run: |
+          mkdir -p xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}
+          
+          echo "正在下载内核包 (版本: ${{ env.KERNEL_VERSION }})..."
+          
+          curl -L -o xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}/linux-image-xiaomi-raphael.deb \
+            "https://github.com/${{ github.repository }}/releases/download/kernel-v${{ env.KERNEL_VERSION }}/linux-image-xiaomi-raphael.deb" || echo "下载 linux-image-xiaomi-raphael.deb 失败"
+          
+          curl -L -o xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}/linux-headers-xiaomi-raphael.deb \
+            "https://github.com/${{ github.repository }}/releases/download/kernel-v${{ env.KERNEL_VERSION }}/linux-headers-xiaomi-raphael.deb" || echo "下载 linux-headers-xiaomi-raphael.deb 失败"
+          
+          curl -L -o xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}/firmware-xiaomi-raphael.deb \
+            "https://github.com/${{ github.repository }}/releases/download/kernel-v${{ env.KERNEL_VERSION }}/firmware-xiaomi-raphael.deb" || echo "下载 firmware-xiaomi-raphael.deb 失败"
+          
+          curl -L -o xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}/sm8150-xiaomi-raphael.dtb \
+            "https://github.com/${{ github.repository }}/releases/download/kernel-v${{ env.KERNEL_VERSION }}/sm8150-xiaomi-raphael.dtb" || echo "下载 sm8150-xiaomi-raphael.dtb 失败"
+          
+          if [[ "${{ env.SYSTEM_TYPE }}" == *"desktop"* ]]; then
+            curl -L -o xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}/alsa-xiaomi-raphael.deb \
+              "https://github.com/${{ github.repository }}/releases/download/kernel-v${{ env.KERNEL_VERSION }}/alsa-xiaomi-raphael.deb" || echo "下载 alsa-xiaomi-raphael.deb 失败"
+          fi
+          
+          echo "下载的内核包列表:"
+          ls -la xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}/
+          
+          if [ ! -f "xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}/linux-image-xiaomi-raphael.deb" ]; then
+            echo "错误: 必要的内核包未下载成功"
+            exit 1
+          fi
+          
+          KERNEL_PKG_VERSION=$(dpkg-deb -f xiaomi-raphael-debs_${{ env.KERNEL_VERSION }}/linux-image-xiaomi-raphael.deb Package | sed 's/linux-image-//')
+          echo "提取的内核包版本: $KERNEL_PKG_VERSION"
+          echo "kernel_pkg_version=$KERNEL_PKG_VERSION" >> $GITHUB_OUTPUT
+
+      - name: 构建系统镜像
+        id: build-image
+        run: |
+          echo "开始构建 ${{ env.SYSTEM_TYPE }} 镜像..."
+          echo "桌面环境: ${{ env.DESKTOP_ENV }}"
+          
+          case "${{ env.SYSTEM_TYPE }}" in
+            "ubuntu-desktop")
+              sudo sh ubuntu-desktop_build.sh "${{ env.DESKTOP_ENV }}" "${{ env.KERNEL_VERSION }}"
+              ;;
+            "ubuntu-server")
+              sudo sh ubuntu-server_build.sh "${{ env.KERNEL_VERSION }}"
+              ;;
+            *)
+              echo "错误: 未知的系统类型: ${{ env.SYSTEM_TYPE }}"
+              exit 1
+              ;;
+          esac
+          
+          echo "镜像构建完成!"
+          
+          if [ -f "rootfs.img" ]; then
+            ROOTFS_UUID=$(sudo blkid -s UUID -o value rootfs.img)
+            echo "rootfs.img UUID: $ROOTFS_UUID"
+            echo "rootfs_uuid=$ROOTFS_UUID" >> $GITHUB_OUTPUT
+          else
+            echo "警告: rootfs.img 文件不存在"
+            echo "rootfs_uuid=未知" >> $GITHUB_OUTPUT
+          fi
+
+      - name: 压缩镜像
+        run: |
+          if [ -f "rootfs.img" ]; then
+            echo "正在压缩rootfs.img为7z格式..."
+            # 检查文件大小
+            FILE_SIZE=$(stat -c%s rootfs.img)
+            # 1.5GB = 1610612736 bytes
+            if [ $FILE_SIZE -gt 1610612736 ]; then
+              echo "文件大于1.5GB，使用分卷压缩..."
+              # 分卷压缩，每卷1.4GB（留出安全余量）
+              7z a -mx=9 -v1400m rootfs.7z rootfs.img
+              echo "分卷压缩完成，生成的文件:"
+              ls -la rootfs.7z.*
+            else
+              echo "文件小于1.5GB，使用普通压缩..."
+              7z a -mx=9 rootfs.7z rootfs.img
+              echo "压缩完成: $(ls -lh rootfs.7z)"
+            fi
+          else
+            echo "错误: rootfs.img 不存在"
+            exit 1
+          fi
+
+      - name: 获取构建信息
+        id: build-info
+        run: |
+          TIMESTAMP=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')
+          echo "timestamp=$TIMESTAMP" >> $GITHUB_OUTPUT
+          
+          OS_NAME="Ubuntu"
+          OS_VERSION="noble"
+          echo "os_name=$OS_NAME" >> $GITHUB_OUTPUT
+          echo "os_version=$OS_VERSION" >> $GITHUB_OUTPUT
+          
+          if [[ "${{ env.SYSTEM_TYPE }}" == *"desktop"* ]]; then
+            SYSTEM_CATEGORY="Desktop"
+          else
+            SYSTEM_CATEGORY="Server"
+          fi
+          echo "system_category=$SYSTEM_CATEGORY" >> $GITHUB_OUTPUT
+          
+          DESKTOP_TYPE="${{ env.DESKTOP_ENV }}"
+          case "$DESKTOP_TYPE" in
+            "phosh-core")
+              DESKTOP_FRIENDLY="Phosh Core"
+              ;;
+            "phosh-full")
+              DESKTOP_FRIENDLY="Phosh Full"
+              ;;
+            "phosh-phone")
+              DESKTOP_FRIENDLY="Phosh Phone"
+              ;;
+            "kde-full")
+              DESKTOP_FRIENDLY="KDE Plasma Full"
+              ;;
+            "gnome-full")
+              DESKTOP_FRIENDLY="GNOME Full"
+              ;;
+            "xfce-full")
+              DESKTOP_FRIENDLY="Xfce Full"
+              ;;
+            *)
+              DESKTOP_FRIENDLY="$DESKTOP_TYPE"
+              ;;
+          esac
+          echo "desktop_friendly=$DESKTOP_FRIENDLY" >> $GITHUB_OUTPUT
+
+      - name: 生成Release信息
+        id: release-info
+        run: |
+          TAG="${{ env.SYSTEM_TYPE }}-v${{ env.KERNEL_VERSION }}"
+          if [[ "${{ env.SYSTEM_TYPE }}" == *"desktop"* ]]; then
+            TAG="${TAG}-${{ env.DESKTOP_ENV }}"
+          fi
+          echo "tag_name=$TAG" >> $GITHUB_OUTPUT
+          
+          RELEASE_NAME="${{ steps.build-info.outputs.os_name }} ${{ steps.build-info.outputs.system_category }} 镜像 v${{ env.KERNEL_VERSION }}"
+          if [[ "${{ env.SYSTEM_TYPE }}" == *"desktop"* ]]; then
+            RELEASE_NAME="${RELEASE_NAME} (${{ steps.build-info.outputs.desktop_friendly }})"
+          fi
+          echo "release_name=$RELEASE_NAME" >> $GITHUB_OUTPUT
+
+      - name: 生成Release描述
+        id: release-desc
+        run: |
+          DESCRIPTION="## 小米 Raphael 设备 ${{ steps.build-info.outputs.os_name }} ${{ steps.build-info.outputs.system_category }} 镜像\n\n"
+          DESCRIPTION="${DESCRIPTION}### 系统信息\n"
+          DESCRIPTION="${DESCRIPTION}- 系统版本: ${{ steps.build-info.outputs.os_name }} ${{ steps.build-info.outputs.os_version }}\n"
+          DESCRIPTION="${DESCRIPTION}- 内核版本: ${{ steps.download-kernel.outputs.kernel_pkg_version }}\n"
+          DESCRIPTION="${DESCRIPTION}- 系统镜像UUID: ${{ steps.build-image.outputs.rootfs_uuid }}\n"
+          
+          if [[ "${{ env.SYSTEM_TYPE }}" == *"desktop"* ]]; then
+            DESCRIPTION="${DESCRIPTION}- 桌面环境: ${{ steps.build-info.outputs.desktop_friendly }}\n"
+          fi
+          
+          DESCRIPTION="${DESCRIPTION}- 构建时间: ${{ steps.build-info.outputs.timestamp }}\n"
+          DESCRIPTION="${DESCRIPTION}- 构建 ID: ${{ env.BUILD_TIMESTAMP }}\n\n"
+          
+          if [[ "${{ env.SYSTEM_TYPE }}" == *"server"* ]]; then
+            DESCRIPTION="${DESCRIPTION}### 特性说明\n"
+            DESCRIPTION="${DESCRIPTION}- 无图形界面的服务器版本\n"
+            DESCRIPTION="${DESCRIPTION}- 包含基础网络管理工具\n"
+            DESCRIPTION="${DESCRIPTION}- 已安装 SSH 服务器\n"
+            DESCRIPTION="${DESCRIPTION}- 已安装中文语言支持\n"
+            DESCRIPTION="${DESCRIPTION}- 包含必要的设备驱动和固件\n"
+          else
+            DESCRIPTION="${DESCRIPTION}### 特性说明\n"
+            DESCRIPTION="${DESCRIPTION}- 带有图形界面的桌面版本\n"
+            DESCRIPTION="${DESCRIPTION}- 包含 ${{ steps.build-info.outputs.desktop_friendly }} 桌面环境\n"
+            DESCRIPTION="${DESCRIPTION}- 已安装 SSH 服务器\n"
+            DESCRIPTION="${DESCRIPTION}- 已安装中文语言支持\n"
+            DESCRIPTION="${DESCRIPTION}- 包含必要的设备驱动和固件\n"
+
+            DESKTOP_TYPE="${{ env.DESKTOP_ENV }}"
+            if [[ "$DESKTOP_TYPE" == *"phosh"* ]]; then
+              DESCRIPTION="${DESCRIPTION}- 针对手机使用进行了优化\n"
+              DESCRIPTION="${DESCRIPTION}- 包含 Phosh 手机界面组件\n"
+              if [[ "$DESKTOP_TYPE" == "phosh-core" ]]; then
+                DESCRIPTION="${DESCRIPTION}- 基础 Phosh 环境\n"
+              elif [[ "$DESKTOP_TYPE" == "phosh-full" ]]; then
+                DESCRIPTION="${DESCRIPTION}- 完整的 Phosh 环境\n"
+              elif [[ "$DESKTOP_TYPE" == "phosh-phone" ]]; then
+                DESCRIPTION="${DESCRIPTION}- 手机优化的 Phosh 环境\n"
+              fi
+            elif [[ "$DESKTOP_TYPE" == *"kde"* ]]; then
+              DESCRIPTION="${DESCRIPTION}- 针对 KDE Plasma 进行了优化配置\n"
+              DESCRIPTION="${DESCRIPTION}- 包含完整的 KDE 应用套件 (KDE Applications)\n"
+              DESCRIPTION="${DESCRIPTION}- 预装 Discover 软件中心\n"
+              DESCRIPTION="${DESCRIPTION}- 包含 KDE 多媒体应用 (Dragon Player, KMix等)\n"
+              DESCRIPTION="${DESCRIPTION}- 预装 KDE 办公套件 (Calligra)\n"
+              DESCRIPTION="${DESCRIPTION}- 包含 KDE 图形工具 (Gwenview, Okular等)\n"
+              DESCRIPTION="${DESCRIPTION}- 预装 KDE 网络工具 (KTorrent, KGet等)\n"
+            elif [[ "$DESKTOP_TYPE" == *"gnome"* ]]; then
+              DESCRIPTION="${DESCRIPTION}- 针对 GNOME 进行了优化配置\n"
+              DESCRIPTION="${DESCRIPTION}- 包含 GNOME 完整应用套件\n"
+              DESCRIPTION="${DESCRIPTION}- 预装 GNOME 软件中心\n"
+            elif [[ "$DESKTOP_TYPE" == *"xfce"* ]]; then
+              DESCRIPTION="${DESCRIPTION}- 针对 Xfce 进行了优化配置\n"
+              DESCRIPTION="${DESCRIPTION}- 轻量级桌面环境，适合资源受限的设备\n"
+              DESCRIPTION="${DESCRIPTION}- 包含 Xfce 应用套件\n"
+            fi
+          fi
+          
+          DESCRIPTION="${DESCRIPTION}\n### 安装说明\n"
+          DESCRIPTION="${DESCRIPTION}1. 下载所有分卷文件（如果文件大于1.5GB，会有多个分卷）\n"
+          DESCRIPTION="${DESCRIPTION}2. 合并分卷：\`7z x rootfs.7z.001\` 或 \`cat rootfs.7z.* > rootfs.7z\`\n"
+          DESCRIPTION="${DESCRIPTION}3. 解压得到 rootfs.img: \`7z x rootfs.7z\`\n"
+          DESCRIPTION="${DESCRIPTION}4. 将 rootfs.img 写入到设备分区\n"
+          DESCRIPTION="${DESCRIPTION}5. 确保设备树文件正确放置\n"
+          
+          echo "description<<EOF" >> $GITHUB_OUTPUT
+          echo -e "$DESCRIPTION" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: 准备上传文件列表
+        id: upload-files
+        run: |
+          UPLOAD_FILES=""
+          if ls rootfs.7z.* 1> /dev/null 2>&1; then
+            # 有分卷文件
+            for file in rootfs.7z.*; do
+              UPLOAD_FILES="${UPLOAD_FILES}${file}\n"
+            done
+          elif [ -f "rootfs.7z" ]; then
+            # 单个文件
+            UPLOAD_FILES="rootfs.7z"
+          else
+            echo "错误: 没有找到要上传的文件"
+            exit 1
+          fi
+          echo -e "上传文件列表:\n$UPLOAD_FILES"
+          echo "files<<EOF" >> $GITHUB_OUTPUT
+          echo -e "$UPLOAD_FILES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: 创建 Release 并上传镜像
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.release-info.outputs.tag_name }}
+          name: ${{ steps.release-info.outputs.release_name }}
+          body: ${{ steps.release-desc.outputs.description }}
+          draft: false
+          prerelease: false
+          files: |
+            ${{ steps.upload-files.outputs.files }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 上传镜像作为工作流制品
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SYSTEM_TYPE }}-${{ env.DESKTOP_ENV }}-image-v${{ env.KERNEL_VERSION }}
+          path: |
+            rootfs.7z
+            rootfs.7z.*
+          retention-days: 30
+
+      - name: 清理临时文件
+        if: always()
+        run: |
+          echo "清理临时文件..."
+          sudo rm -f rootfs.img rootfs.7z rootfs.7z.* 2>/dev/null || true
+          sudo rm -rf rootdir 2>/dev/null || true
+          rm -rf xiaomi-raphael-debs_* 2>/dev/null || true
